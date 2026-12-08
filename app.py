@@ -17,6 +17,12 @@ announcement would go from accepted to rejected, publication is refused and the
 offending prefixes/ASes are listed; the old table stays in force.  Announcements
 and withdrawals remain available while a candidate is staged.  Only a clean
 publish switches the whole table.
+
+The page still submits the complete IPv4 authorization table, but staging does
+not rebuild a whole prefix index: the candidate's index is derived from the
+active table's persistent (path-copied) index by applying only the row-level
+difference, so both tables share the lookup data of every untouched prefix.
+Indexes that no live table references anymore are reclaimed.
 """
 
 from __future__ import annotations
@@ -25,6 +31,8 @@ import ipaddress
 import json
 import os
 import threading
+import weakref
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Iterable, Optional
@@ -182,27 +190,216 @@ class Announcement:
         return self.prefix.text, self.origin
 
 
-class _TrieNode:
-    __slots__ = ("children", "rows")
+# --------------------------------------------------------------------------
+# Shared prefix index
+# --------------------------------------------------------------------------
 
-    def __init__(self):
-        self.children: dict[int, _TrieNode] = {}
-        self.rows: list[int] = []
+# Every index node registers here on creation.  Nodes form no cycles, so
+# CPython refcounting reclaims a node as soon as no live table's index reaches
+# it; ``len(_LIVE_INDEX_NODES)`` is therefore the current footprint of all
+# prefix indexes (active table plus staged candidate, if any).
+_LIVE_INDEX_NODES: "weakref.WeakSet[_IndexNode]" = weakref.WeakSet()
+
+
+class _IndexNode:
+    """Immutable node of the bitwise IPv4 prefix trie shared between tables.
+
+    ``children`` maps the next address bit (0/1) to child nodes; ``entries``
+    holds the authorizations whose prefix ends exactly at this node.  Nodes
+    are never mutated in place: inserts and removals copy only the nodes on
+    the affected path (at most 32 for IPv4) and reference every other
+    subtree, so two tables differing in a few rows share the lookup data of
+    all untouched prefixes.
+    """
+
+    __slots__ = ("children", "entries", "__weakref__")
+
+    def __init__(self, children=None, entries=()):
+        self.children: dict[int, "_IndexNode"] = (
+            children if children is not None else {}
+        )
+        self.entries: tuple[Authorization, ...] = tuple(entries)
+        _LIVE_INDEX_NODES.add(self)
+
+
+def _bit(address: int, depth: int) -> int:
+    return (address >> (31 - depth)) & 1
+
+
+def _node_insert(
+    node: Optional[_IndexNode],
+    address: int,
+    depth: int,
+    prefixlen: int,
+    auth: Authorization,
+) -> _IndexNode:
+    """Return a new node with ``auth`` added; untouched subtrees are shared."""
+    if depth == prefixlen:
+        children = dict(node.children) if node else {}
+        entries = node.entries if node else ()
+        return _IndexNode(children, entries + (auth,))
+    bit = _bit(address, depth)
+    children = dict(node.children) if node else {}
+    children[bit] = _node_insert(children.get(bit), address, depth + 1, prefixlen, auth)
+    return _IndexNode(children, node.entries if node else ())
+
+
+def _node_remove(
+    node: Optional[_IndexNode],
+    address: int,
+    depth: int,
+    prefixlen: int,
+    auth: Authorization,
+) -> Optional[_IndexNode]:
+    """Return a new node with one occurrence of ``auth`` removed.
+
+    Nodes left without entries or children are pruned (``None``), which keeps
+    the trie compact and lets superseded indexes be reclaimed.
+    """
+    if node is None:
+        return None
+    if depth == prefixlen:
+        entries = list(node.entries)
+        try:
+            entries.remove(auth)
+        except ValueError:
+            return node
+        if not entries and not node.children:
+            return None
+        return _IndexNode(dict(node.children), tuple(entries))
+    bit = _bit(address, depth)
+    child = node.children.get(bit)
+    new_child = _node_remove(child, address, depth + 1, prefixlen, auth)
+    if new_child is child:
+        return node
+    children = dict(node.children)
+    if new_child is None:
+        children.pop(bit, None)
+    else:
+        children[bit] = new_child
+    if not children and not node.entries:
+        return None
+    return _IndexNode(children, node.entries)
+
+
+class SharedPrefixIndex:
+    """An immutable prefix index; updates return new indexes that share nodes."""
+
+    __slots__ = ("root", "size")
+
+    def __init__(self, root: Optional[_IndexNode] = None, size: int = 0):
+        self.root = root
+        self.size = size
+
+    def insert(self, auth: Authorization) -> "SharedPrefixIndex":
+        prefix = auth.prefix
+        return SharedPrefixIndex(
+            _node_insert(self.root, prefix.address, 0, prefix.prefixlen, auth),
+            self.size + 1,
+        )
+
+    def remove(self, auth: Authorization) -> "SharedPrefixIndex":
+        prefix = auth.prefix
+        return SharedPrefixIndex(
+            _node_remove(self.root, prefix.address, 0, prefix.prefixlen, auth),
+            max(0, self.size - 1),
+        )
+
+    def covering(self, announcement: Announcement):
+        """Yield every indexed authorization whose prefix covers the announcement.
+
+        A node reached at depth <= the announcement's prefix length was
+        reached by the announcement's own bits, so its entries' prefixes all
+        cover the announcement.  More-specific rows are never visited.
+        """
+        node = self.root
+        if node is None:
+            return
+        yield from node.entries  # default-route rows live at the root
+        address = announcement.prefix.address
+        for depth in range(announcement.prefix.prefixlen):
+            node = node.children.get(_bit(address, depth))
+            if node is None:
+                break
+            yield from node.entries
+
+
+def _iter_nodes(root: Optional[_IndexNode]):
+    """Yield each node reachable from ``root`` once (identity-based)."""
+    seen: set[int] = set()
+    stack = [root] if root is not None else []
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        yield node
+        stack.extend(node.children.values())
+
+
+def index_stats(
+    active: "AuthorizationTable", candidate: Optional["AuthorizationTable"]
+) -> dict:
+    """Node counts behind the active/candidate tables, for the status page.
+
+    ``shared_nodes`` counts nodes that are literally the same objects in both
+    indexes — the lookup data the candidate reused instead of rebuilding.
+    ``live_nodes`` is the process-wide count of index nodes still referenced;
+    it drops again once a replaced or cleared candidate (or a superseded
+    active table) was the last referrer of its private nodes.
+    """
+    active_ids = {id(node) for node in _iter_nodes(active._index.root)}
+    stats = {
+        "active_nodes": len(active_ids),
+        "candidate_nodes": None,
+        "shared_nodes": None,
+        "live_nodes": len(_LIVE_INDEX_NODES),
+    }
+    if candidate is not None:
+        candidate_nodes = list(_iter_nodes(candidate._index.root))
+        stats["candidate_nodes"] = len(candidate_nodes)
+        stats["shared_nodes"] = sum(
+            1 for node in candidate_nodes if id(node) in active_ids
+        )
+    return stats
 
 
 class AuthorizationTable:
-    """Authorization table with a prefix trie for covering-prefix lookup."""
+    """Authorization table plus its share of the persistent prefix index.
 
-    def __init__(self, rows: Iterable[Authorization] = ()):
+    With ``base`` set, the index is derived from the base table's index by
+    applying only the row-level difference (as a multiset), so prefixes that
+    did not change keep sharing their lookup data instead of being
+    re-indexed.  Row *order* stays per-table: each table records its own row
+    positions and takes its first matching authorization in its own order,
+    even when the underlying index nodes are shared with another table.
+    """
+
+    def __init__(
+        self,
+        rows: Iterable[Authorization] = (),
+        base: Optional["AuthorizationTable"] = None,
+    ):
         self.rows: list[Authorization] = list(rows)
-        self._root = _TrieNode()
-        for index, row in enumerate(self.rows):
-            node = self._root
-            address = row.prefix.address
-            for depth in range(row.prefix.prefixlen):
-                bit = (address >> (31 - depth)) & 1
-                node = node.children.setdefault(bit, _TrieNode())
-            node.rows.append(index)
+        # Row content -> positions in this table, in row order.  Evaluation
+        # reports the first matching row of *this* table even when the index
+        # is shared with a table that orders the same rows differently.
+        self._positions: dict[Authorization, list[int]] = {}
+        for position, row in enumerate(self.rows):
+            self._positions.setdefault(row, []).append(position)
+        if base is None:
+            index = SharedPrefixIndex()
+            for row in self.rows:
+                index = index.insert(row)
+        else:
+            index = base._index
+            for row, count in (Counter(base.rows) - Counter(self.rows)).items():
+                for _ in range(count):
+                    index = index.remove(row)
+            for row, count in (Counter(self.rows) - Counter(base.rows)).items():
+                for _ in range(count):
+                    index = index.insert(row)
+        self._index = index
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -211,33 +408,29 @@ class AuthorizationTable:
         return iter(self.rows)
 
     def matching_rows(self, announcement: Announcement) -> list[Authorization]:
-        """Rows on the announcement's trie path that actually cover it.
-
-        A row at depth < announcement prefix length was reached by the
-        announcement's own bits, so the row's prefix covers the announcement
-        (the explicit cover check keeps this honest). Rows deeper than the
-        announcement are reached too, but do not cover it and are filtered out.
-        """
-        found: list[int] = []
-        node = self._root
-        found.extend(node.rows)  # only a default-route row could live here
-        address = announcement.prefix.address
-        for depth in range(announcement.prefix.prefixlen):
-            bit = (address >> (31 - depth)) & 1
-            node = node.children.get(bit)
-            if node is None:
-                break
-            found.extend(node.rows)
+        """Rows covering the announcement, in this table's own row order."""
+        seen: set[Authorization] = set()
+        positions: list[int] = []
+        for row in self._index.covering(announcement):
+            if row in seen:
+                continue
+            seen.add(row)
+            positions.extend(self._positions[row])
         # Table order keeps "which authorization matched" reproducible even
         # when several rows authorize the announcement.
-        return [self.rows[i] for i in sorted(found)]
+        return [self.rows[i] for i in sorted(positions)]
 
     def evaluate(self, announcement: Announcement) -> tuple[bool, Optional[Authorization]]:
-        """Acceptance and the first authorizing row, in table order."""
-        for row in self.matching_rows(announcement):
-            if row.matches(announcement):
-                return True, row
-        return False, None
+        """Acceptance and the first authorizing row, in this table's row order."""
+        best_position: Optional[int] = None
+        best_row: Optional[Authorization] = None
+        for row in self._index.covering(announcement):
+            if not row.matches(announcement):
+                continue
+            position = self._positions[row][0]
+            if best_position is None or position < best_position:
+                best_position, best_row = position, row
+        return best_row is not None, best_row
 
     def to_dicts(self) -> list[dict]:
         return [row.to_dict() for row in self.rows]
@@ -301,27 +494,31 @@ def parse_authorization_entry(entry, position: int) -> Authorization:
     return Authorization(prefix=prefix, max_len=max_len, origin=origin)
 
 
-def parse_authorization_list(payload) -> AuthorizationTable:
+def parse_authorization_list(
+    payload, base: Optional[AuthorizationTable] = None
+) -> AuthorizationTable:
     if isinstance(payload, dict):
         if "authorizations" not in payload:
             raise ValidationError("JSON 必须包含 authorizations 列表")
         payload = payload["authorizations"]
     if isinstance(payload, str):
-        return parse_authorization_text(payload)
+        return parse_authorization_text(payload, base=base)
     if not isinstance(payload, list):
         raise ValidationError("authorizations 必须是列表")
     rows = [parse_authorization_entry(entry, i) for i, entry in enumerate(payload, 1)]
-    return AuthorizationTable(rows)
+    return AuthorizationTable(rows, base=base)
 
 
-def parse_authorization_text(text: str) -> AuthorizationTable:
+def parse_authorization_text(
+    text: str, base: Optional[AuthorizationTable] = None
+) -> AuthorizationTable:
     """Accept JSON, JSON-lines, or ``prefix max_len origin`` per line."""
     stripped = text.strip()
     if not stripped:
-        return AuthorizationTable()
+        return AuthorizationTable(base=base)
     if stripped.startswith("[") or stripped.startswith("{"):
         try:
-            return parse_authorization_list(json.loads(stripped))
+            return parse_authorization_list(json.loads(stripped), base=base)
         except json.JSONDecodeError as exc:
             raise ValidationError(f"授权表 JSON 解析失败：{exc}") from exc
     rows = []
@@ -349,7 +546,7 @@ def parse_authorization_text(text: str) -> AuthorizationTable:
                 origin=normalize_asn(origin_text),
             )
         )
-    return AuthorizationTable(rows)
+    return AuthorizationTable(rows, base=base)
 
 
 # --------------------------------------------------------------------------
@@ -451,6 +648,7 @@ def api_state():
                 "last_preflight": g.store.last_preflight,
                 "working_set_revision": g.store.working_set_revision,
                 "published_at": g.store.published_at,
+                "index": index_stats(g.store.table, candidate),
             }
         )
 
@@ -508,23 +706,31 @@ def api_withdraw():
 
 @app.post("/api/candidate")
 def api_candidate():
-    """Stage a candidate table; the active table is untouched."""
+    """Stage a candidate table; the active table is untouched.
+
+    The page submits the complete table; the candidate's prefix index is
+    derived from the active table's index under the lock, so only rows that
+    actually differ get (re)indexed and untouched prefixes keep sharing
+    their lookup data.  An invalid candidate changes nothing.
+    """
     payload = request.get_json(silent=True) if request.is_json else None
     raw_text: Optional[str] = None
     if isinstance(payload, dict) and isinstance(payload.get("authorizations"), str):
         raw_text = payload["authorizations"]
     elif not request.is_json:
         raw_text = request.form.get("authorizations")
-    try:
-        if raw_text is not None:
-            candidate = parse_authorization_text(raw_text)
-        else:
-            candidate = parse_authorization_list(payload)
-    except ValidationError as exc:
-        return jsonify({"error": str(exc)}), 400
-    if raw_text is None:
-        raw_text = json.dumps(candidate.to_dicts(), ensure_ascii=False, indent=2)
     with g.store.lock:
+        try:
+            if raw_text is not None:
+                candidate = parse_authorization_text(raw_text, base=g.store.table)
+            else:
+                candidate = parse_authorization_list(payload, base=g.store.table)
+        except ValidationError as exc:
+            return jsonify({"error": str(exc)}), 400
+        if raw_text is None:
+            raw_text = json.dumps(candidate.to_dicts(), ensure_ascii=False, indent=2)
+        # Replacing a staged candidate drops the only reference to its index;
+        # nodes it did not share with the active table are reclaimed.
         g.store.candidate = candidate
         g.store.candidate_text = raw_text
         g.store.last_preflight = None
@@ -536,6 +742,7 @@ def api_candidate():
                     "rows": candidate.to_dicts(),
                     "text": raw_text,
                 },
+                "index": index_stats(g.store.table, candidate),
                 "revision": g.store.revision,
             }
         )
@@ -544,11 +751,17 @@ def api_candidate():
 @app.delete("/api/candidate")
 def api_candidate_clear():
     with g.store.lock:
+        # Dropping the staged table releases its private index nodes.
         g.store.candidate = None
         g.store.candidate_text = None
         g.store.last_preflight = None
         g.store.revision += 1
-        return jsonify({"candidate": {"active": False, "rows": None, "text": None}})
+        return jsonify(
+            {
+                "candidate": {"active": False, "rows": None, "text": None},
+                "index": index_stats(g.store.table, None),
+            }
+        )
 
 
 @app.post("/api/preflight")
@@ -592,26 +805,36 @@ def api_publish():
                 ),
                 409,
             )
-        previous_rows = len(g.store.table)
+        previous = g.store.table
         adopted = g.store.candidate
+        # The candidate's index was derived from the current table's index at
+        # staging time, so publishing only re-labels it: nothing is
+        # re-indexed, and the nodes private to the superseded table become
+        # reclaimable as soon as this request drops the old reference.
+        shared_with_previous = index_stats(previous, adopted)["shared_nodes"]
         g.store.table = adopted
         g.store.candidate = None
         g.store.candidate_text = None
         g.store.published_at = timestamp()
         g.store.last_preflight = check_result(g.store, [], "publish", len(adopted))
         g.store.last_preflight["checked_at"] = g.store.published_at
+        g.store.last_preflight["index_shared_with_previous"] = shared_with_previous
         g.store.revision += 1
         return jsonify(
             {
                 "published": True,
                 "ok": True,
                 "affected": [],
-                "previous_rows": previous_rows,
+                "previous_rows": len(previous),
                 "active_rows": len(g.store.table),
                 "candidate_rows": len(adopted),
                 "announcement_count": len(g.store.announcements),
                 "checked_at": g.store.published_at,
                 "published_at": g.store.published_at,
+                "index": {
+                    **index_stats(g.store.table, None),
+                    "shared_with_previous": shared_with_previous,
+                },
                 "table": g.store.table.to_dicts(),
                 "announcements": [
                     verdict_for(a, g.store.table) for a in g.store.announcements

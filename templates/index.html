@@ -43,7 +43,7 @@
 
     <section class="panel wide">
       <h2>新版授权表与发布</h2>
-      <p class="hint">提交只暂存候选表，不改变生效表。预查与发布都会对当前未撤回通告重新计算。</p>
+      <p class="hint">提交只暂存候选表，不改变生效表；候选索引与生效表共用未改动前缀的查找数据。预查与发布都会对当前未撤回通告重新计算。</p>
       <form id="candidate-form">
         <textarea id="candidate-text" spellcheck="false"
           placeholder="每行：前缀 最大长度 起源AS&#10;10.0.0.0/8 16 65001&#10;203.0.113.0/24 24 AS65010"></textarea>

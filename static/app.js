@@ -79,6 +79,19 @@
     el("ann-empty").hidden = data.announcements.length > 0;
   }
 
+  function indexLine(index) {
+    if (!index) return "";
+    const parts = [];
+    if (index.candidate_nodes != null) {
+      parts.push(
+        `候选索引 ${index.candidate_nodes} 个节点，其中 ${index.shared_nodes} 个与生效表共用` +
+        `（新建 ${index.candidate_nodes - index.shared_nodes} 个）`
+      );
+    }
+    parts.push(`当前存活索引节点 ${index.live_nodes} 个`);
+    return "索引：" + parts.join("；") + "。";
+  }
+
   function renderCandidate(data) {
     const candidate = data.candidate;
     const active = candidate && candidate.active;
@@ -87,9 +100,10 @@
     clearBtn.disabled = !active;
     if (active) {
       if (document.activeElement !== candidateText) candidateText.value = candidate.text;
-      summary.textContent = `候选表已暂存：${candidate.rows.length} 条授权，尚未生效。`;
+      summary.textContent = `候选表已暂存：${candidate.rows.length} 条授权，尚未生效。`
+        + indexLine(data.index);
     } else {
-      summary.textContent = "未暂存候选表。";
+      summary.textContent = "未暂存候选表。" + indexLine(data.index);
     }
   }
 
@@ -109,11 +123,15 @@
     const note = stale
       ? "通告工作集在此次核对后有增删，发布时会重新核算。"
       : (check.kind === "publish" ? "发布时已按当时工作集重新核算。" : "预查不改变任何状态。");
+    const reused = check.index_shared_with_previous;
+    const reuseNote = (check.kind === "publish" && check.ok && typeof reused === "number")
+      ? ` 新表沿用暂存索引（与上一版共用 ${reused} 个节点），未整表重建。`
+      : "";
     resultBox.className = "result " + (check.ok ? "ok" : "bad");
     resultBox.innerHTML = `<h3>${title}</h3>
       <div>核对范围：${check.announcement_count} 条未撤回通告；
       生效表 ${check.active_rows} 条 → 候选表 ${check.candidate_rows} 条
-      （${check.checked_at}）。${note}</div>
+      （${check.checked_at}）。${note}${reuseNote}</div>
       ${items.length ? `<ul>${lines}</ul>` : ""}`;
     resultBox.hidden = false;
   }
