@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>路由起源授权预查台</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>路由起源授权预查台</h1>
+      <p class="subtitle">换表前核对：只在授权同时覆盖前缀、满足长度上限且起源 AS 匹配时放行。</p>
+    </div>
+    <div class="status" id="status-chip">加载中…</div>
+  </header>
+
+  <main class="layout">
+    <section class="panel">
+      <h2>生效授权表 <span class="count" id="active-count">0</span></h2>
+      <p class="hint">判定依据：前缀被覆盖 / 长度 ≤ 上限 / 起源 AS 相同，三者缺一不可。</p>
+      <table class="grid" id="active-table">
+        <thead><tr><th>授权前缀</th><th>最长可放行</th><th>起源 AS</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <p class="meta" id="published-meta"></p>
+    </section>
+
+    <section class="panel">
+      <h2>通告工作集 <span class="count" id="ann-count">0</span></h2>
+      <p class="hint">预查期间照常增撤；撤回后的通告不再参与发布门禁。</p>
+      <form id="ann-form" class="inline-form">
+        <label>前缀<input id="ann-prefix" name="prefix" placeholder="例如 10.1.2.0/24" required></label>
+        <label>起源 AS<input id="ann-origin" name="origin" placeholder="65001 或 AS65001" required></label>
+        <button type="submit">录入通告</button>
+      </form>
+      <table class="grid" id="ann-table">
+        <thead><tr><th>前缀</th><th>起源 AS</th><th>判定</th><th>匹配授权</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <p class="empty" id="ann-empty">暂无通告。</p>
+    </section>
+
+    <section class="panel wide">
+      <h2>新版授权表与发布</h2>
+      <p class="hint">提交只暂存候选表，不改变生效表。预查与发布都会对当前未撤回通告重新计算。</p>
+      <form id="candidate-form">
+        <textarea id="candidate-text" spellcheck="false"
+          placeholder="每行：前缀 最大长度 起源AS&#10;10.0.0.0/8 16 65001&#10;203.0.113.0/24 24 AS65010"></textarea>
+        <div class="hint">也接受 JSON 数组：[{"prefix":"10.0.0.0/8","max_len":16,"origin":"AS65001"}]。</div>
+        <div class="actions">
+          <button type="submit" id="stage-btn">提交候选表</button>
+          <button type="button" id="preflight-btn" class="secondary" disabled>预查</button>
+          <button type="button" id="publish-btn" class="primary" disabled>发布</button>
+          <button type="button" id="clear-candidate-btn" class="ghost" disabled>清除候选</button>
+        </div>
+      </form>
+      <div id="candidate-summary" class="meta"></div>
+      <div id="result" class="result" hidden></div>
+    </section>
+  </main>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
